@@ -1,0 +1,209 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION        = 'ap-south-1'
+        AWS_ACCOUNT_ID    = credentials('AWS_ACCOUNT_ID')
+        ECR_REPO_NAME     = 'blue-green-app'
+        ECR_REGISTRY      = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        IMAGE_TAG         = "${env.GIT_COMMIT[0..7]}"
+        IMAGE_URI         = "${ECR_REGISTRY}/${ECR_REPO_NAME}:${IMAGE_TAG}"
+        ALB_ARN           = credentials('ALB_ARN')
+        BLUE_TG_ARN       = credentials('BLUE_TG_ARN')
+        GREEN_TG_ARN      = credentials('GREEN_TG_ARN')
+        LISTENER_ARN      = credentials('ALB_LISTENER_ARN')
+        TF_DIR            = 'terraform'
+        SMOKE_URL         = credentials('GREEN_SERVICE_URL')
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo "==> Checking out source code..."
+                checkout scm
+                sh 'git log --oneline -5'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                echo "==> Building multi-stage Docker image: ${IMAGE_URI}"
+                sh """
+                    docker build \
+                        --build-arg BUILD_DATE=\$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+                        --build-arg GIT_COMMIT=${IMAGE_TAG} \
+                        -t ${IMAGE_URI} \
+                        -t ${ECR_REGISTRY}/${ECR_REPO_NAME}:latest \
+                        .
+                """
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                echo "==> Authenticating to ECR and pushing image..."
+                sh """
+                    aws ecr get-login-password --region ${AWS_REGION} \
+                        | docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+                    docker push ${IMAGE_URI}
+                    docker push ${ECR_REGISTRY}/${ECR_REPO_NAME}:latest
+
+                    echo "Image pushed: ${IMAGE_URI}"
+                """
+            }
+        }
+
+        stage('Terraform Init & Plan') {
+            steps {
+                echo "==> Running Terraform plan for GREEN ECS service..."
+                dir("${TF_DIR}") {
+                    sh """
+                        terraform init -reconfigure \
+                            -backend-config="bucket=sai-devops-tf-state" \
+                            -backend-config="key=blue-green/terraform.tfstate" \
+                            -backend-config="region=${AWS_REGION}"
+
+                        terraform plan \
+                            -var="image_uri=${IMAGE_URI}" \
+                            -var="environment=green" \
+                            -var="aws_region=${AWS_REGION}" \
+                            -out=green.tfplan
+                    """
+                }
+            }
+        }
+
+        stage('Terraform Apply — Provision Green') {
+            steps {
+                echo "==> Provisioning GREEN ECS Fargate service..."
+                dir("${TF_DIR}") {
+                    sh 'terraform apply -auto-approve green.tfplan'
+                }
+            }
+        }
+
+        stage('Health Check — Green Tasks') {
+            steps {
+                echo "==> Waiting for GREEN ECS tasks to reach RUNNING state..."
+                sh """
+                    CLUSTER_NAME=\$(aws ecs list-clusters --region ${AWS_REGION} \
+                        --query 'clusterArns[0]' --output text | awk -F/ '{print \$NF}')
+
+                    TIMEOUT=120
+                    ELAPSED=0
+                    while [ \$ELAPSED -lt \$TIMEOUT ]; do
+                        RUNNING=\$(aws ecs describe-services \
+                            --cluster \$CLUSTER_NAME \
+                            --services blue-green-app-green \
+                            --region ${AWS_REGION} \
+                            --query 'services[0].runningCount' \
+                            --output text)
+                        echo "Running tasks: \$RUNNING"
+                        if [ "\$RUNNING" -ge "1" ]; then
+                            echo "GREEN service is healthy!"
+                            exit 0
+                        fi
+                        sleep 10
+                        ELAPSED=\$((ELAPSED + 10))
+                    done
+                    echo "ERROR: GREEN tasks did not start in time."
+                    exit 1
+                """
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                echo "==> Running smoke tests against GREEN service..."
+                sh 'chmod +x scripts/smoke-test.sh && scripts/smoke-test.sh ${SMOKE_URL}'
+            }
+        }
+
+        stage('Shift Traffic — 10% to Green') {
+            steps {
+                echo "==> Shifting 10% traffic to GREEN target group..."
+                sh """
+                    chmod +x scripts/switch-traffic.sh
+                    scripts/switch-traffic.sh \
+                        ${LISTENER_ARN} \
+                        ${BLUE_TG_ARN} \
+                        ${GREEN_TG_ARN} \
+                        90 10 \
+                        ${AWS_REGION}
+                """
+                echo "==> Pausing 60s to observe metrics..."
+                sleep(time: 60, unit: 'SECONDS')
+            }
+        }
+
+        stage('Shift Traffic — 100% to Green') {
+            steps {
+                echo "==> Shifting 100% traffic to GREEN target group..."
+                sh """
+                    scripts/switch-traffic.sh \
+                        ${LISTENER_ARN} \
+                        ${BLUE_TG_ARN} \
+                        ${GREEN_TG_ARN} \
+                        0 100 \
+                        ${AWS_REGION}
+                """
+                echo "==> Full cut-over to GREEN complete."
+            }
+        }
+
+        stage('Destroy Blue Service') {
+            steps {
+                echo "==> Tearing down old BLUE ECS service..."
+                dir("${TF_DIR}") {
+                    sh """
+                        terraform destroy \
+                            -var="image_uri=${IMAGE_URI}" \
+                            -var="environment=blue" \
+                            -var="aws_region=${AWS_REGION}" \
+                            -target=module.ecs_blue \
+                            -auto-approve
+                    """
+                }
+                echo "==> BLUE service destroyed. Deployment complete."
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ Blue-Green deployment completed successfully."
+            echo "   Image: ${IMAGE_URI}"
+            slackSend(
+                color: 'good',
+                message: "✅ *Deployment SUCCESS* | App: blue-green-app | Tag: ${IMAGE_TAG} | Branch: ${env.BRANCH_NAME}"
+            )
+        }
+        failure {
+            echo "❌ Pipeline FAILED — initiating automatic rollback..."
+            sh """
+                scripts/switch-traffic.sh \
+                    ${LISTENER_ARN} \
+                    ${GREEN_TG_ARN} \
+                    ${BLUE_TG_ARN} \
+                    0 100 \
+                    ${AWS_REGION} || true
+            """
+            slackSend(
+                color: 'danger',
+                message: "❌ *Deployment FAILED & ROLLED BACK* | App: blue-green-app | Tag: ${IMAGE_TAG} | Branch: ${env.BRANCH_NAME}"
+            )
+        }
+        always {
+            sh 'docker rmi ${IMAGE_URI} || true'
+            cleanWs()
+        }
+    }
+}
